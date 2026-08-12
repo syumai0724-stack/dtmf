@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>DTMF Dial Pad (Hold & Record)</title>
+    
+    <style>
+        /* --- 携帯電話風デザインのCSSを適用 --- */
+        body {
+            background-color: #f0f0f0; 
+            font-family: Arial, sans-serif;
+        }
+
+        .keypad {
+            display: grid;
+            grid-template-columns: repeat(3, 80px); /* ボタンを小さく */
+            gap: 15px; /* ボタン間の間隔を広く */
+            width: 300px; /* 全体の幅を調整 */
+            margin: 50px auto 20px;
+            padding: 20px;
+            border-radius: 20px; /* 外枠を丸く */
+            background-color: #333; /* 携帯電話のような暗い背景色 */
+            box-shadow: 0 4px 8px rgba(0, 0, 0, 0.4); /* 影をつけて立体感を出す */
+        }
+
+        button {
+            padding: 15px 0;
+            font-size: 28px;
+            font-weight: bold;
+            color: #fff;
+            cursor: pointer;
+            touch-action: manipulation;
+            -webkit-user-select: none;
+            user-select: none;
+            -webkit-touch-callout: none;
+            
+            /* 携帯電話ボタン風のデザイン */
+            background-color: #555;
+            border: none;
+            border-radius: 50%; /* ボタンを丸くする！ */
+            box-shadow: 0 3px 0 #222; /* 押しボタン感を強調 */
+            transition: all 0.05s;
+        }
+
+        /* ボタンが押されている時のフィードバック */
+        button:active {
+            background-color: #777;
+            box-shadow: 0 1px 0 #222; /* 影を引っ込めて沈んだように見せる */
+            transform: translateY(2px);
+        }
+
+        /* 録音コントロール部分のスタイル */
+        .controls {
+            text-align: center;
+            margin-bottom: 20px;
+            color: #333;
+        }
+        #status {
+            font-weight: bold;
+            margin-top: 10px;
+            color: #333;
+        }
+        .controls button {
+            padding: 10px 15px;
+            font-size: 16px;
+            margin: 0 5px;
+            background-color: #007bff; /* 青色のコントロールボタン */
+            color: white;
+            border-radius: 5px;
+            border: none;
+        }
+        /* コピーライト */
+        .copyright {
+            text-align: center;
+            margin: 10px auto 30px;
+            color: #666;
+            font-size: 14px;
+        }
+    </style>
+</head>
+<body>
+    
+    <div class="controls">
+        <button id="startButton">録音開始</button>
+        <button id="stopButton" disabled>録音停止</button>
+        <button id="downloadButton" disabled>ダウンロード</button>
+        <p id="status">待機中</p>
+    </div>
+
+    <div class="keypad">
+        <button data-key="1">1</button>
+        <button data-key="2">2</button>
+        <button data-key="3">3</button>
+        <button data-key="4">4</button>
+        <button data-key="5">5</button>
+        <button data-key="6">6</button>
+        <button data-key="7">7</button>
+        <button data-key="8">8</button>
+        <button data-key="9">9</button>
+        <button data-key="*">*</button>
+        <button data-key="0">0</button>
+        <button data-key="#">#</button>
+    </div>
+
+    <div class="copyright">©︎ 2026 Serina Kato</div>
+
+    <script>
+        // ============================================================
+        // DTMF Dial Pad - iPhone / Safari 対応版
+        // ・AudioContext はページ読み込み時に再生開始しない
+        // ・最初のユーザー操作の中で resume() を await してから発音
+        // ・Pointer Events を使用し、iPhone / iPad / PC を共通化
+        // ・長押し中は音を鳴らし、指を離すと停止
+        // ・録音機能は従来どおり
+        // ============================================================
+
+        let audioContext = null;
+        let masterGainNode = null;
+        let recorderDestination = null;
+
+        const activeOscillators = new Map();
+
+        let mediaRecorder = null;
+        let audioChunks = [];
+
+        const DTMF_FREQUENCIES = {
+            '1': [697, 1209], '2': [697, 1336], '3': [697, 1477],
+            '4': [770, 1209], '5': [770, 1336], '6': [770, 1477],
+            '7': [852, 1209], '8': [852, 1336], '9': [852, 1477],
+            '*': [941, 1209], '0': [941, 1336], '#': [941, 1477]
+        };
+
+        const GAIN_VALUE = 0.3;
+
+        const startButton = document.getElementById('startButton');
+        const stopButton = document.getElementById('stopButton');
+        const downloadButton = document.getElementById('downloadButton');
+        const status = document.getElementById('status');
+
+        // ------------------------------------------------------------
+        // AudioContext を「ユーザー操作の中」で確実に初期化・再開
+        // ------------------------------------------------------------
+        async function ensureAudioReady() {
+            const AudioContextClass =
+                window.AudioContext || window.webkitAudioContext;
+
+            if (!AudioContextClass) {
+                throw new Error('このブラウザはWeb Audio APIに対応していません。');
+            }
+
+            if (!audioContext) {
+                // iPhone Safariではユーザー操作中に生成することが重要
+                audioContext = new AudioContextClass();
+
+                masterGainNode = audioContext.createGain();
+                masterGainNode.gain.value = 1.0;
+                masterGainNode.connect(audioContext.destination);
+
+                // 録音用の出力
+                recorderDestination =
+                    audioContext.createMediaStreamDestination();
+                masterGainNode.connect(recorderDestination);
+            }
+
+            if (audioContext.state !== 'running') {
+                await audioContext.resume();
+            }
+
+            // iOSでAudioContextがrunningになるまで待つ
+            if (audioContext.state !== 'running') {
+                throw new Error('AudioContextを開始できませんでした。');
+            }
+
+            return audioContext;
+        }
+
+        // ------------------------------------------------------------
+        // DTMF再生
+        // ------------------------------------------------------------
+        function playDTMF(key) {
+            if (!audioContext || audioContext.state !== 'running') {
+                return;
+            }
+
+            if (activeOscillators.has(key)) {
+                return;
+            }
+
+            const frequencies = DTMF_FREQUENCIES[key];
+            if (!frequencies) return;
+
+            const [fRow, fCol] = frequencies;
+            const now = audioContext.currentTime;
+
+            const gainNode = audioContext.createGain();
+
+            // クリック音を防ぐため、ごく短い立ち上がりを入れる
+            gainNode.gain.setValueAtTime(0.0001, now);
+            gainNode.gain.exponentialRampToValueAtTime(
+                GAIN_VALUE,
+                now + 0.005
+            );
+            gainNode.connect(masterGainNode);
+
+            const oscRow = audioContext.createOscillator();
+            const oscCol = audioContext.createOscillator();
+
+            oscRow.type = 'sine';
+            oscCol.type = 'sine';
+
+            oscRow.frequency.setValueAtTime(fRow, now);
+            oscCol.frequency.setValueAtTime(fCol, now);
+
+            oscRow.connect(gainNode);
+            oscCol.connect(gainNode);
+
+            oscRow.start(now);
+            oscCol.start(now);
+
+            activeOscillators.set(key, {
+                oscRow,
+                oscCol,
+                gainNode
+            });
+        }
+
+        // ------------------------------------------------------------
+        // DTMF停止
+        // ------------------------------------------------------------
+        function stopDTMF(key) {
+            const item = activeOscillators.get(key);
+
+            if (!item || !audioContext) {
+                return;
+            }
+
+            const now = audioContext.currentTime;
+
+            try {
+                // 音を急に切らず、短いフェードアウト
+                item.gainNode.gain.cancelScheduledValues(now);
+                item.gainNode.gain.setValueAtTime(
+                    Math.max(item.gainNode.gain.value, 0.0001),
+                    now
+                );
+                item.gainNode.gain.exponentialRampToValueAtTime(
+                    0.0001,
+                    now + 0.005
+                );
+
+                item.oscRow.stop(now + 0.01);
+                item.oscCol.stop(now + 0.01);
+            } catch (e) {
+                // すでに停止済みの場合は無視
+            }
+
+            activeOscillators.delete(key);
+        }
+
+        function stopAllDTMF() {
+            for (const key of activeOscillators.keys()) {
+                stopDTMF(key);
+            }
+        }
+
+        // ------------------------------------------------------------
+        // 録音
+        // ------------------------------------------------------------
+        async function startRecording() {
+            try {
+                await ensureAudioReady();
+
+                audioChunks = [];
+
+                if (!window.MediaRecorder) {
+                    status.textContent =
+                        'このブラウザでは録音機能を利用できません。';
+                    return;
+                }
+
+                mediaRecorder =
+                    new MediaRecorder(recorderDestination.stream);
+
+                mediaRecorder.ondataavailable = event => {
+                    if (event.data && event.data.size > 0) {
+                        audioChunks.push(event.data);
+                    }
+                };
+
+                mediaRecorder.onstop = () => {
+                    status.textContent =
+                        '録音完了。ダウンロード可能です。';
+                    startButton.disabled = false;
+                    stopButton.disabled = true;
+                    downloadButton.disabled = false;
+                };
+
+                mediaRecorder.start();
+
+                startButton.disabled = true;
+                stopButton.disabled = false;
+                downloadButton.disabled = true;
+                status.textContent = '🔴 録音中...';
+
+            } catch (error) {
+                console.error(error);
+                status.textContent =
+                    '音声を開始できませんでした。もう一度タップしてください。';
+            }
+        }
+
+        function stopRecording() {
+            stopAllDTMF();
+
+            if (mediaRecorder &&
+                mediaRecorder.state !== 'inactive') {
+                mediaRecorder.stop();
+            }
+        }
+
+        function downloadRecording() {
+            if (audioChunks.length === 0) {
+                status.textContent = '録音データがありません。';
+                return;
+            }
+
+            const mimeType =
+                audioChunks[0].type || 'audio/webm';
+
+            const audioBlob =
+                new Blob(audioChunks, { type: mimeType });
+
+            const audioUrl =
+                URL.createObjectURL(audioBlob);
+
+            const a = document.createElement('a');
+            a.href = audioUrl;
+            a.download =
+                'dtmf_recording_' + Date.now() + '.webm';
+
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+
+            setTimeout(() => {
+                URL.revokeObjectURL(audioUrl);
+            }, 1000);
+
+            status.textContent = 'ダウンロードしました。';
+        }
+
+        // ------------------------------------------------------------
+        // キーパッド
+        // Pointer Events に統一
+        // ------------------------------------------------------------
+        const buttons =
+            document.querySelectorAll('.keypad button');
+
+        buttons.forEach(button => {
+            const key = button.getAttribute('data-key');
+
+            let pointerActive = false;
+
+            button.addEventListener('pointerdown', async event => {
+                event.preventDefault();
+
+                if (pointerActive) return;
+                pointerActive = true;
+
+                try {
+                    // iPhone Safariでは、このイベントの中で
+                    // AudioContextを開始する
+                    await ensureAudioReady();
+
+                    if (!pointerActive) return;
+
+                    playDTMF(key);
+
+                    // 指がボタンから外れても追跡できるようにする
+                    if (button.setPointerCapture &&
+                        event.pointerId !== undefined) {
+                        try {
+                            button.setPointerCapture(event.pointerId);
+                        } catch (e) {}
+                    }
+                } catch (error) {
+                    console.error(error);
+                    pointerActive = false;
+                    status.textContent =
+                        '音声を開始できませんでした。もう一度タップしてください。';
+                }
+            }, { passive: false });
+
+            const release = event => {
+                if (!pointerActive) return;
+
+                event.preventDefault();
+                pointerActive = false;
+                stopDTMF(key);
+
+                if (button.releasePointerCapture &&
+                    event.pointerId !== undefined) {
+                    try {
+                        button.releasePointerCapture(event.pointerId);
+                    } catch (e) {}
+                }
+            };
+
+            button.addEventListener(
+                'pointerup',
+                release,
+                { passive: false }
+            );
+
+            button.addEventListener(
+                'pointercancel',
+                release,
+                { passive: false }
+            );
+
+            button.addEventListener(
+                'lostpointercapture',
+                () => {
+                    pointerActive = false;
+                    stopDTMF(key);
+                }
+            );
+
+            // iPhoneの長押しによる選択・メニューを抑制
+            button.addEventListener(
+                'contextmenu',
+                event => event.preventDefault()
+            );
+        });
+
+        // ページから離れた場合は必ず発振器を停止
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+                stopAllDTMF();
+            }
+        });
+
+        window.addEventListener('blur', stopAllDTMF);
+
+        // 録音ボタン
+        startButton.addEventListener(
+            'click',
+            startRecording
+        );
+
+        stopButton.addEventListener(
+            'click',
+            stopRecording
+        );
+
+        downloadButton.addEventListener(
+            'click',
+            downloadRecording
+        );
+    </script>
+</body>
+</html>
